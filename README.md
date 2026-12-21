@@ -162,6 +162,15 @@ Tri veci, ktoré stoja za zmienku, lebo sa na nich dá pošmyknúť:
 Súčty sa **neskladajú zo sérií** – portál ich posiela hotové v `text_sumar`,
 takže sa zobrazuje presne to, čo vidí užívateľ v portáli.
 
+### Rýchly štart a cache
+
+Stiahnuté mesiace sa ukladajú na disk (`.storage/magna.<entry_id>`). Po
+reštarte Home Assistant naštartuje hneď z nich a nové a chýbajúce mesiace
+dotiahne na pozadí, takže pomalý portál neblokuje štart. Pri úplne prvom
+spustení bez cache sa stiahnu len posledné dva mesiace a zvyšok histórie
+(po ukotvenie) na pozadí; dovtedy sa nezobrazuje odhad zostatku a neimportujú
+sa štatistiky, lebo by vyšli z neúplného radu.
+
 ## Upozornenie
 
 Neoficiálna integrácia, nijako nesúvisí s MAGNA ENERGIA, a.s. Portál sa môže

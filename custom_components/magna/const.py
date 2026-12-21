@@ -31,6 +31,8 @@ GRANULARITY_DAY = 3
 # takže predchádzajúci mesiac treba prepisovať.
 HISTORY_MONTHS_FIRST_RUN = 12
 HISTORY_MONTHS_REFRESH = 2
+# Verzia suboru cache (homeassistant.helpers.storage.Store).
+STORAGE_VERSION = 1
 
 # Druh odberného miesta sa rozpozná zo sufixu labelu. JS v portáli robí to
 # isté (mg_get_data() testuje koniec na "- Požičovňa").

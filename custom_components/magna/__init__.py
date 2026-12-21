@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import MagnaApi
-from .const import CONF_POINT_CODE, CONF_POINT_LABEL
+from .const import CONF_POINT_CODE, CONF_POINT_LABEL, DOMAIN
 from .coordinator import MagnaCoordinator
 
 PLATFORMS = [Platform.SENSOR]
@@ -29,12 +29,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: MagnaConfigEntry) -> boo
         code=entry.data[CONF_POINT_CODE],
         label=entry.data[CONF_POINT_LABEL],
     )
-    await coordinator.async_config_entry_first_refresh()
+    if await coordinator.async_load_cache():
+        # Studeny restart: data mame na disku, siet pocka na pozadie.
+        coordinator.async_set_updated_data(coordinator.cached_data())
+    else:
+        # Prvy start bez cache: len najnovsie mesiace, rychlo.
+        await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = coordinator
     # Zmena ukotvenia meni aj to, ci senzor zostatku vobec existuje.
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Dotiahnutie novych a starsich mesiacov bez blokovania startu. Chyba
+    # prihlasenia spusti reauth priamo v koordinatore.
+    entry.async_create_background_task(
+        hass, coordinator.async_refresh_full(), f"{DOMAIN} refresh"
+    )
     return True
 
 

@@ -15,17 +15,27 @@ from homeassistant.components.recorder.statistics import async_add_external_stat
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter
 
 from .api import MagnaApi, MagnaAuthError, MagnaError, kind_for_label, point_code, slug
+from .models import (
+    MagnaMonth,
+    MagnaPoint,
+    month_from_dict,
+    month_to_dict,
+    point_from_dict,
+    point_to_dict,
+)
 from .const import (
     CONF_ANCHOR_KWH,
     CONF_ANCHOR_MONTH,
     DOMAIN,
     GRANULARITY_DAY,
     HISTORY_MONTHS_FIRST_RUN,
+    STORAGE_VERSION,
     HISTORY_MONTHS_REFRESH,
     INTERVAL_MONTH,
     KIND_BANK_RETURN,
@@ -42,37 +52,6 @@ _LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
-class MagnaPoint:
-    """Odberné miesto.
-
-    `eic` je atribút `data-value` z portálu -- posiela sa v požiadavke, ale je
-    to len poradie v rozbaľovačke a pri zmene účtu sa posunie. Na identitu
-    (unique_id, statistic_id) slúži `code`, čo je EIC kód z labelu.
-    """
-
-    label: str
-    kind: str
-    eic: str
-    code: str
-
-
-@dataclass
-class MagnaMonth:
-    """Jeden mesiac jedného odberného miesta."""
-
-    month: date
-    total: float | None = None
-    cost: float | None = None
-    cost_label: str | None = None
-    bands: dict[str, float] = field(default_factory=dict)
-    daily: dict[str, dict[date, float]] = field(default_factory=dict)
-
-    @property
-    def has_data(self) -> bool:
-        return bool(self.total)
-
-
-@dataclass
 class MagnaData:
     """Stav integrácie."""
 
@@ -80,6 +59,9 @@ class MagnaData:
     months: dict[str, dict[date, MagnaMonth]] = field(default_factory=dict)
     anchor_kwh: float | None = None
     anchor_month: date | None = None
+    # False, kym nie je stiahnuty cely rad od ukotvenia (studeny start bez
+    # cache): zostatok by z neuplneho radu vysiel zle, tak sa nezobrazuje.
+    history_complete: bool = True
 
     @property
     def kinds(self) -> set[str]:
@@ -124,7 +106,11 @@ class MagnaData:
         skutočnosť** -- v auguste o 68,44 kWh, teda 5,3 % prebytku. Preto sa
         oplatí ukotvenie po každej faktúre prepísať.
         """
-        if self.anchor_kwh is None or self.anchor_month is None:
+        if (
+            self.anchor_kwh is None
+            or self.anchor_month is None
+            or not self.history_complete
+        ):
             return None
         vklady = self.months.get(KIND_SURPLUS) or {}
         vybery = self.months.get(KIND_BANK_RETURN) or {}
@@ -270,7 +256,14 @@ class MagnaCoordinator(DataUpdateCoordinator[MagnaData]):
         self.point_code = code
         self.point_label = label
         self._points: list[MagnaPoint] | None = None
-        self._first_run = True
+        self._store: Store[dict] = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
+        )
+        # Najstarsi mesiac, po ktory sa uz uspesne presiel plny (spatny) beh.
+        self._complete_from: date | None = None
+        self._cached_points: list[MagnaPoint] = []
+        # True len pocas behu, ktory ma dotiahnut aj starsie chybajuce mesiace.
+        self._full = False
         # Stiahnute mesiace sa drzia medzi refreshmi. Bezny refresh tiahne len
         # posledne dva (starsie sa uz nemenia, okrem doplnenia pozicovne pri
         # fakturacii), ale zostatok potrebuje cely rad od ukotvenia.
@@ -320,29 +313,98 @@ class MagnaCoordinator(DataUpdateCoordinator[MagnaData]):
             return None, None
         return float(kwh), mesiac
 
+    async def async_load_cache(self) -> bool:
+        """Nacita mesiace z disku. True, ak cache staci na okamzity start.
+
+        Poskodena alebo cudzia cache sa ticho zahodi -- v najhorsom pripade
+        sa rad stiahne odznova.
+        """
+        try:
+            stored = await self._store.async_load()
+            if not stored:
+                return False
+            points = [point_from_dict(p) for p in stored.get("points") or []]
+            months = {
+                kind: {
+                    date.fromisoformat(k): month_from_dict(v)
+                    for k, v in by_month.items()
+                }
+                for kind, by_month in (stored.get("months") or {}).items()
+            }
+            complete_from = stored.get("complete_from")
+            complete_from = date.fromisoformat(complete_from) if complete_from else None
+        except (KeyError, TypeError, ValueError, AttributeError) as err:
+            _LOGGER.warning("cache sa nepodarilo nacitat, stiahne sa odznova: %s", err)
+            return False
+        if not any(p.kind == KIND_CONSUMPTION and p.code == self.point_code for p in points):
+            return False
+        self._cached_points = points
+        self._months = months
+        self._complete_from = complete_from
+        return True
+
+    def cached_data(self) -> MagnaData:
+        """MagnaData postavene len z cache, bez siete."""
+        kotva_kwh, kotva_mesiac = self._anchor()
+        return MagnaData(
+            points=list(self._cached_points),
+            months={k: dict(v) for k, v in self._months.items()},
+            anchor_kwh=kotva_kwh,
+            anchor_month=kotva_mesiac,
+            history_complete=self._is_complete(self._required_months(kotva_mesiac)),
+        )
+
+    def _store_payload(self) -> dict:
+        return {
+            "complete_from": self._complete_from.isoformat()
+            if self._complete_from
+            else None,
+            "points": [point_to_dict(p) for p in (self._points or [])],
+            "months": {
+                kind: {m.isoformat(): month_to_dict(v) for m, v in by_month.items()}
+                for kind, by_month in self._months.items()
+            },
+        }
+
+    def _required_months(self, kotva_mesiac: date | None) -> list[date]:
+        """Mesiace, ktore treba mat (od najnovsieho), aby sedel zostatok."""
+        dnes = dt_util.now().date()
+        pocet = HISTORY_MONTHS_FIRST_RUN
+        if kotva_mesiac is not None:
+            # Zostatok sa sklada od ukotvenia, takze treba dotiahnut az po ten
+            # mesiac, aj keby bol starsi.
+            od_kotvy = (dnes.year - kotva_mesiac.year) * 12 + (
+                dnes.month - kotva_mesiac.month
+            )
+            pocet = max(pocet, od_kotvy + 1)
+        return [_month_back(_first_of_month(dnes), i) for i in range(pocet)]
+
+    def _is_complete(self, required: list[date]) -> bool:
+        return self._complete_from is not None and self._complete_from <= required[-1]
+
+    async def async_refresh_full(self) -> None:
+        """Refresh vratane starsich, ešte nestiahnutych mesiacov.
+
+        Spusta sa na pozadi po nastaveni integracie, aby start HA nečakal na
+        desiatky pomalych poziadaviek.
+        """
+        self._full = True
+        try:
+            await self.async_refresh()
+        finally:
+            self._full = False
+
     async def _async_update_data(self) -> MagnaData:
         kotva_kwh, kotva_mesiac = self._anchor()
+        required = self._required_months(kotva_mesiac)
+        recent = required[:HISTORY_MONTHS_REFRESH]
         try:
-            data = MagnaData(
-                points=await self._async_points(),
-                anchor_kwh=kotva_kwh,
-                anchor_month=kotva_mesiac,
-            )
-            dnes = dt_util.now().date()
-            pocet = HISTORY_MONTHS_REFRESH
-            if self._first_run:
-                pocet = HISTORY_MONTHS_FIRST_RUN
-                if kotva_mesiac is not None:
-                    # Zostatok sa sklada od ukotvenia, takze na prvom behu
-                    # treba dotiahnut az po ten mesiac, aj keby bol starsi.
-                    od_kotvy = (dnes.year - kotva_mesiac.year) * 12 + (
-                        dnes.month - kotva_mesiac.month
-                    )
-                    pocet = max(pocet, od_kotvy + 1)
-            mesiace = [_month_back(_first_of_month(dnes), i) for i in range(pocet)]
-
-            for point in data.points:
-                data.months.setdefault(point.kind, {})
+            points = await self._async_points()
+            for point in points:
+                ma = self._months.setdefault(point.kind, {})
+                mesiace = list(recent)
+                if self._full:
+                    mesiace += [m for m in required[HISTORY_MONTHS_REFRESH:] if m not in ma]
                 for mesiac in mesiace:
                     try:
                         raw = await self.api.async_load(
@@ -359,19 +421,32 @@ class MagnaCoordinator(DataUpdateCoordinator[MagnaData]):
                             "mesiac %s pre %s sa nestiahol: %s", mesiac, point.kind, err
                         )
                         continue
-                    data.months[point.kind][mesiac] = self._parse_month(mesiac, raw)
+                    ma[mesiac] = self._parse_month(mesiac, raw)
+                    # Priebezne, nech sa pri restarte uprostred stahovania
+                    # nestrati to, co uz mame.
+                    self._store.async_delay_save(self._store_payload, 30)
         except MagnaAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except MagnaError as err:
             raise UpdateFailed(str(err)) from err
 
-        # Zlucit s tym, co uz mame -- refresh tiahne len posledne mesiace.
-        for kind, mesiace_kind in data.months.items():
-            self._months.setdefault(kind, {}).update(mesiace_kind)
-        data.months = {k: dict(v) for k, v in self._months.items()}
+        if self._full and (
+            self._complete_from is None or required[-1] < self._complete_from
+        ):
+            self._complete_from = required[-1]
 
-        self._first_run = False
-        self._import_statistics(data)
+        data = MagnaData(
+            points=points,
+            months={k: dict(v) for k, v in self._months.items()},
+            anchor_kwh=kotva_kwh,
+            anchor_month=kotva_mesiac,
+            history_complete=self._is_complete(required),
+        )
+        self._store.async_delay_save(self._store_payload, 30)
+        # Statistiky su kumulativne od prveho dna v rade, takze z neuplneho
+        # radu sa neimportuju -- prepisali by spravne sumy.
+        if data.history_complete:
+            self._import_statistics(data)
         return data
 
     @staticmethod
